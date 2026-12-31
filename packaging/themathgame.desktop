@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=TheMathGame
+Comment=Math game for 1st graders: solve the falling brick wall
+Exec=themathgame
+Icon=themathgame
+Terminal=false
+Categories=Education;Math;Game;
+Keywords=math;kids;addition;subtraction;game;
+StartupNotify=true

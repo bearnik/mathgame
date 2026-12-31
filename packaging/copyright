@@ -1,0 +1,15 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: mathgame
+Source: https://github.com/bearnik/mathgame
+
+Files: *
+Copyright: 2026 Nikolay Dinchev
+License: GPL-3.0-only
+ On Debian and Ubuntu systems the full text of the GNU General Public License
+ version 3 can be found in /usr/share/common-licenses/GPL-3.
+
+Files: usr/local/lib/libwgpu_native.so
+Copyright: 2026 The wgpu-native developers
+License: MIT OR Apache-2.0
+ wgpu-native v29 (https://github.com/gfx-rs/wgpu-native), redistributed
+ unmodified from the official release archive.
