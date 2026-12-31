@@ -1,0 +1,272 @@
+namespace mathgame
+
+priv fn color_bg() -> ui.Color { ui.Color.srgb(15u8, 20u8, 33u8, 1.0) }
+priv fn color_hud() -> ui.Color { ui.Color.srgb(11u8, 16u8, 27u8, 1.0) }
+priv fn color_hud_line() -> ui.Color { ui.Color.srgb(38u8, 52u8, 78u8, 1.0) }
+priv fn color_white() -> ui.Color { ui.Color.srgb(244u8, 248u8, 255u8, 1.0) }
+priv fn color_muted() -> ui.Color { ui.Color.srgb(148u8, 163u8, 190u8, 1.0) }
+priv fn color_accent() -> ui.Color { ui.Color.srgb(255u8, 214u8, 92u8, 1.0) }
+priv fn color_wrong() -> ui.Color { ui.Color.srgb(229u8, 72u8, 77u8, 1.0) }
+priv fn color_rock() -> ui.Color { ui.Color.srgb(43u8, 49u8, 58u8, 1.0) }
+
+/// Fill color of the drawn operator bricks, matching each Number Blocks set's face.
+pub fn set_face(set: u64) -> ui.Color {
+    match set {
+        0 => ui.Color.srgb(250u8, 184u8, 120u8, 1.0)
+        1 => ui.Color.srgb(255u8, 166u8, 0u8, 1.0)
+        2 => ui.Color.srgb(132u8, 196u8, 8u8, 1.0)
+        3 => ui.Color.srgb(12u8, 102u8, 196u8, 1.0)
+        _ => ui.Color.srgb(190u8, 20u8, 62u8, 1.0)
+    }
+}
+
+/// Ink color of the drawn operator bricks, matching each Number Blocks set's digits.
+pub fn set_ink(set: u64) -> ui.Color {
+    match set {
+        0 => ui.Color.srgb(90u8, 37u8, 0u8, 1.0)
+        1 => ui.Color.srgb(83u8, 27u8, 0u8, 1.0)
+        2 => ui.Color.srgb(37u8, 57u8, 0u8, 1.0)
+        3 => ui.Color.srgb(0u8, 13u8, 78u8, 1.0)
+        _ => ui.Color.srgb(78u8, 0u8, 20u8, 1.0)
+    }
+}
+
+/// Draws the whole window from `s`.
+pub fn draw_game(s: Game, mut v: ui.View<Msg>) {
+    let root = v.style(ui.Style { bg: .Some(color_bg()) })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.PauseToggle)
+        v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.Submit)
+        v.key(ui.KeyIn.Backspace, ui.Mods {}, Msg.Backspace)
+        v.key(ui.KeyIn.Char { ch: '0' }, ui.Mods {}, Msg.Digit { d: 0 })
+        v.key(ui.KeyIn.Char { ch: '1' }, ui.Mods {}, Msg.Digit { d: 1 })
+        v.key(ui.KeyIn.Char { ch: '2' }, ui.Mods {}, Msg.Digit { d: 2 })
+        v.key(ui.KeyIn.Char { ch: '3' }, ui.Mods {}, Msg.Digit { d: 3 })
+        v.key(ui.KeyIn.Char { ch: '4' }, ui.Mods {}, Msg.Digit { d: 4 })
+        v.key(ui.KeyIn.Char { ch: '5' }, ui.Mods {}, Msg.Digit { d: 5 })
+        v.key(ui.KeyIn.Char { ch: '6' }, ui.Mods {}, Msg.Digit { d: 6 })
+        v.key(ui.KeyIn.Char { ch: '7' }, ui.Mods {}, Msg.Digit { d: 7 })
+        v.key(ui.KeyIn.Char { ch: '8' }, ui.Mods {}, Msg.Digit { d: 8 })
+        v.key(ui.KeyIn.Char { ch: '9' }, ui.Mods {}, Msg.Digit { d: 9 })
+        if s.error_text is .Some(msg) {
+            draw_error(msg, mut v)
+        } else {
+            draw_wall(s, mut v)
+            draw_ground(s, mut v)
+            draw_hud(s, mut v)
+            if s.phase is .LevelDone { draw_banner(mut v) }
+            if s.paused { draw_pause(mut v) }
+        }
+    }
+}
+
+/// The brick wall: each problem column, plus any bricks breaking away from solved columns.
+priv fn draw_wall(s: Game, mut v: ui.View<Msg>) {
+    let ncols = s.columns.len()
+    for c in 0..ncols {
+        let st = s.columns[c].status
+        let hidden = st is .Destroying | .Gone
+        if !hidden && s.clock_ns >= s.columns[c].drop_start_ns {
+            let rows = s.columns[c].tiles.len()
+            let top = column_top(rows)
+            let shift = s.drop_shift(c, top)
+            for r in 0..rows {
+                let (x, y) = tile_xy(ncols, c, r, rows)
+                let kind = s.columns[c].tiles[r]
+                let selected = kind is .Answer && s.selected == .Some(c)
+                let wrong = kind is .Answer && st is .Wrong
+                brick_at(s, mut v, "t_${c}_${r}", c, kind, x, y - shift, 1.0, 0.0, selected, wrong, kind is .Answer)
+            }
+        }
+    }
+    for i in 0..s.pieces.len() {
+        let p = s.pieces[i]
+        let elapsed = if s.clock_ns >= p.born_ns { s.clock_ns - p.born_ns } else { 0 }
+        let (x, y, rot, alpha) = piece_pose(p, elapsed)
+        if x >= -TILE && x <= WIN_W && y <= WIN_H && alpha > 0.01 {
+            brick_at(s, mut v, "p_${i}", p.col, p.kind, x, y, alpha, rot, false, false, false)
+        }
+    }
+}
+
+/// One brick placed at (x, y) as a direct child of the current stack. `selected` draws the
+/// highlight ring, `wrong` paints the brick red, `click` makes it select `col`.
+priv fn brick_at(s: Game, mut v: ui.View<Msg>, key: str, col: u64, kind: TileKind, x: f32, y: f32, alpha: f32, rot: f32, selected: bool, wrong: bool, click: bool) {
+    let pad = ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 }
+    v.col(key, ui.Box { w: .Fill, h: .Fill, pad }) { mut v =>
+        let skin = v.style(ui.Style { rotation: rot, opacity: alpha })
+        v.stack("brick", ui.Box { w: .Fixed { pt: TILE }, h: .Fixed { pt: TILE }, style: skin }) { mut v =>
+            if click { v.on_click(Msg.Select { col }) }
+            draw_brick_body(s, mut v, col, kind, selected, wrong)
+        }
+    }
+}
+
+/// The look of one brick: a Number Blocks digit tile, or a drawn operator tile.
+priv fn draw_brick_body(s: Game, mut v: ui.View<Msg>, col: u64, kind: TileKind, selected: bool, wrong: bool) {
+    let set = col % SET_COUNT
+    let image_id: Option<ui.ImageId> = match kind {
+        .Digit { d } => {
+            let idx = set * 10 + d.to_u64()
+            if idx < s.art.digits.len() { .Some(s.art.digits[idx]) } else { .None }
+        }
+        _ => .None
+    }
+    match image_id {
+        .Some(id) => {
+            v.image("img", ui.Size { w: TILE, h: TILE }, id)
+        }
+        .None => {
+            let fill = if wrong { color_wrong() } else { set_face(set) }
+            let ink = if wrong { color_white() } else { set_ink(set) }
+            let border_w: f32 = if selected { 5.0 } else { 0.0 }
+            let face = v.style(ui.Style { bg: .Some(fill), radius: 16.0, border_w, border: .Some(color_white()) })
+            v.rect("face", ui.Box { w: .Fixed { pt: TILE }, h: .Fixed { pt: TILE }, style: face })
+            let text_style = v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(46.0, ui.FACE_BOLD) })
+            let label = brick_text(s, col, kind)
+            v.col("center", ui.Box { w: .Fixed { pt: TILE }, h: .Fixed { pt: TILE }, align: .Center, justify: .Center }) { mut v =>
+                v.text("label", label, text_style)
+            }
+        }
+    }
+}
+
+/// What an operator/answer brick shows: its symbol, or the digits typed so far.
+priv fn brick_text(s: Game, col: u64, kind: TileKind) -> str {
+    match kind {
+        .Digit { d } => "${d}"
+        .Plus => "+"
+        .Minus => "−"
+        .Equals => "="
+        .Answer => if s.columns[col].typed_len == 0 { "?" } else { "${s.columns[col].typed}" }
+    }
+}
+
+/// The winter ground strip the wall rests on.
+priv fn draw_ground(s: Game, mut v: ui.View<Msg>) {
+    let base_pad = ui.Insets { left: 0.0, top: BOARD_BOTTOM, right: 0.0, bottom: 0.0 }
+    let base = v.style(ui.Style { bg: .Some(color_rock()) })
+    v.col("gbase", ui.Box { w: .Fill, h: .Fill, pad: base_pad }) { mut v =>
+        v.rect("r", ui.Box { w: .Fill, h: .Fixed { pt: GROUND_H }, style: base })
+    }
+    if s.art.ground.len() == 0 { return }
+    for i in 0..9 {
+        let x = i.to_f32() * 129.0
+        let pad = ui.Insets { left: x, top: BOARD_BOTTOM, right: 0.0, bottom: 0.0 }
+        let id = s.art.ground[ground_slot(i)]
+        v.col("g_${i}", ui.Box { w: .Fill, h: .Fill, pad }) { mut v =>
+            v.image("img", ui.Size { w: 129.0, h: 128.0 }, id)
+        }
+    }
+}
+
+/// Top bar: title, hint, level, progress and the Pause button.
+priv fn draw_hud(s: Game, mut v: ui.View<Msg>) {
+    let bar = v.style(ui.Style { bg: .Some(color_hud()), border_w: 1.5, border: .Some(color_hud_line()) })
+    v.row("hud", ui.Box { w: .Fill, h: .Fixed { pt: HUD_H }, style: bar, pad: ui.Insets { left: 26.0, top: 0.0, right: 26.0, bottom: 0.0 }, gap: 22.0, align: .Center }) { mut v =>
+        let title_style = v.style(ui.Style { color: .Some(color_accent()), font: ui.Font.sized(30.0, ui.FACE_BOLD) })
+        v.text("title", "TheMathGame", title_style)
+        v.spacer("push", .Fill, .Hug)
+        let hint_style = v.style(ui.Style { color: .Some(color_muted()), font: ui.Font.sized(15.0, ui.FACE_REGULAR) })
+        v.text("hint", "Click the ? brick  •  type the answer  •  Enter checks", hint_style)
+        let level_style = v.style(ui.Style { color: .Some(color_white()), font: ui.Font.sized(21.0, ui.FACE_SEMIBOLD) })
+        v.text("level", "Level ${s.level}", level_style)
+        let solved_style = v.style(ui.Style { color: .Some(color_muted()), font: ui.Font.sized(19.0, ui.FACE_REGULAR) })
+        v.text("solved", "Solved ${s.solved_count()} / ${s.columns.len()}", solved_style)
+        let pbtn = v.style(ui.Style { bg: .Some(ui.Color.srgb(38u8, 52u8, 78u8, 1.0)), hover_bg: .Some(ui.Color.srgb(52u8, 70u8, 102u8, 1.0)), pressed_bg: .Some(ui.Color.srgb(28u8, 38u8, 58u8, 1.0)), radius: 12.0 })
+        let plabel = v.style(ui.Style { color: .Some(color_white()), font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD) })
+        v.col("pausebtn", ui.Box { w: .Fixed { pt: 118.0 }, h: .Fixed { pt: 42.0 }, style: pbtn, align: .Center, justify: .Center }) { mut v =>
+            v.on_click(Msg.PauseToggle)
+            v.text("pl", "Pause  Esc", plabel)
+        }
+    }
+}
+
+/// The "Level Complete!" card shown while the next wall file is prepared.
+priv fn draw_banner(mut v: ui.View<Msg>) {
+    v.col("donewrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        let panel = v.style(ui.Style { bg: .Some(ui.Color.srgb(20u8, 156u8, 94u8, 0.97)), radius: 26.0, pad: ui.Insets.all(36.0), border_w: 2.0, border: .Some(ui.Color.srgb(120u8, 226u8, 170u8, 1.0)) })
+        v.col("donepanel", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center, style: panel }) { mut v =>
+            v.text("dt", "Level Complete!", v.style(ui.Style { color: .Some(color_white()), font: ui.Font.sized(48.0, ui.FACE_BOLD) }))
+            v.text("ds", "Great job! A new wall is coming...", v.style(ui.Style { color: .Some(ui.Color.srgb(222u8, 246u8, 232u8, 1.0)), font: ui.Font.sized(20.0, ui.FACE_REGULAR) }))
+        }
+    }
+}
+
+/// The Escape pause box: Continue resumes, Give up quits the game.
+priv fn draw_pause(mut v: ui.View<Msg>) {
+    let scrim = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.srgb(6u8, 9u8, 16u8, 0.66)) })
+    v.col("pausewrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: scrim }) { mut v =>
+        let panel = v.style(ui.Style { bg: .Some(ui.Color.srgb(25u8, 34u8, 52u8, 1.0)), radius: 22.0, pad: ui.Insets.all(34.0), border_w: 1.5, border: .Some(ui.Color.srgb(64u8, 84u8, 116u8, 1.0)) })
+        v.col("panel", ui.Box { w: .Hug, h: .Hug, gap: 14.0, align: .Center, style: panel }) { mut v =>
+            v.text("ptitle", "Paused", v.style(ui.Style { color: .Some(color_white()), font: ui.Font.sized(40.0, ui.FACE_BOLD) }))
+            v.text("phint", "The wall will wait for you.", v.style(ui.Style { color: .Some(color_muted()), font: ui.Font.sized(18.0, ui.FACE_REGULAR) }))
+            v.row("pbuttons", ui.Box { gap: 18.0 }) { mut v =>
+                draw_big_button(mut v, "resume", "Continue", Msg.Continue, ui.Color.srgb(32u8, 150u8, 86u8, 1.0), ui.Color.srgb(46u8, 172u8, 102u8, 1.0), ui.Color.srgb(24u8, 124u8, 70u8, 1.0))
+                draw_big_button(mut v, "giveup", "Give up", Msg.GiveUp, ui.Color.srgb(126u8, 46u8, 54u8, 1.0), ui.Color.srgb(148u8, 58u8, 66u8, 1.0), ui.Color.srgb(102u8, 36u8, 44u8, 1.0))
+            }
+        }
+    }
+}
+
+priv fn draw_big_button(mut v: ui.View<Msg>, key: str, label: str, msg: Msg, bg: ui.Color, hover: ui.Color, pressed: ui.Color) {
+    let st = v.style(ui.Style { bg: .Some(bg), hover_bg: .Some(hover), pressed_bg: .Some(pressed), radius: 14.0 })
+    let lt = v.style(ui.Style { color: .Some(color_white()), font: ui.Font.sized(24.0, ui.FACE_BOLD) })
+    v.col(key, ui.Box { w: .Fixed { pt: 200.0 }, h: .Fixed { pt: 62.0 }, style: st, align: .Center, justify: .Center }) { mut v =>
+        v.on_click(msg)
+        v.text("t", label, lt)
+    }
+}
+
+/// Full-window problem report for a level file that could not be loaded.
+priv fn draw_error(msg: str, mut v: ui.View<Msg>) {
+    let scrim = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.srgb(8u8, 10u8, 16u8, 0.9)) })
+    v.col("errwrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: scrim }) { mut v =>
+        let panel = v.style(ui.Style { bg: .Some(ui.Color.srgb(36u8, 24u8, 30u8, 1.0)), radius: 20.0, pad: ui.Insets.all(32.0), border_w: 1.5, border: .Some(ui.Color.srgb(150u8, 66u8, 76u8, 1.0)) })
+        v.col("errpanel", ui.Box { w: .Fixed { pt: 860.0 }, h: .Hug, gap: 14.0, style: panel }) { mut v =>
+            v.text("et", "The level file needs a fix", v.style(ui.Style { color: .Some(color_white()), font: ui.Font.sized(32.0, ui.FACE_BOLD) }))
+            v.text("em", msg, v.style(ui.Style { color: .Some(ui.Color.srgb(255u8, 214u8, 214u8, 1.0)), font: ui.Font.sized(19.0, ui.FACE_REGULAR) }))
+            v.text("eh", "Edit the file, then start the game again — or press Esc / click Quit.", v.style(ui.Style { color: .Some(color_muted()), font: ui.Font.sized(17.0, ui.FACE_REGULAR) }))
+            v.row("ebtns", ui.Box { gap: 12.0 }) { mut v =>
+                draw_big_button(mut v, "quitbtn", "Quit", Msg.GiveUp, ui.Color.srgb(126u8, 46u8, 54u8, 1.0), ui.Color.srgb(148u8, 58u8, 66u8, 1.0), ui.Color.srgb(102u8, 36u8, 44u8, 1.0))
+            }
+        }
+    }
+}
+
+/// The controller: every message updates `g`; the 16 ms frame timer runs while bricks move.
+pub fn on(mut g: Game, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    g.sync_clock()
+    if g.error_text is .Some(_) {
+        match msg {
+            .PauseToggle => cmds.quit()
+            .GiveUp => cmds.quit()
+            _ => ()
+        }
+        return cmds
+    }
+    match msg {
+        .Frame => {
+            g.ticking = false
+            if !g.paused { g.advance() }
+        }
+        .PauseToggle => { g.toggle_pause() }
+        .Continue => { g.paused = false }
+        .GiveUp => { cmds.quit() }
+        .Select { col } => { g.select_col(col) }
+        .Digit { d } => { g.type_digit(d) }
+        .Backspace => { g.backspace() }
+        .Submit => {
+            if g.paused {
+                g.paused = false
+            } else {
+                let _ = g.submit()
+            }
+        }
+    }
+    if !g.paused && g.needs_frames() && !g.ticking {
+        g.ticking = true
+        cmds.after(std.time.millis(16), Msg.Frame)
+    }
+    cmds
+}

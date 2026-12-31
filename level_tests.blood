@@ -1,0 +1,122 @@
+namespace mathgame
+
+test "parse_level reads a valid level and computes answers" {
+    let text = "{\"level\": 2, \"problems\": [{\"a\": 4, \"op\": \"+\", \"b\": 5}, {\"a\": 9, \"op\": \"-\", \"b\": 4}]}"
+    let assert .Ok(d) = parse_level(text)
+    assert d.level == 2
+    assert d.problems.len() == 2
+    assert d.problems[0] == Problem { a: 4, op: .Add, b: 5 }
+    assert d.problems[0].answer() == 9
+    assert d.problems[1].answer() == 5
+}
+
+test "level defaults to 1 when the level key is missing" {
+    let assert .Ok(d) = parse_level("{\"problems\": [{\"a\": 1, \"op\": \"+\", \"b\": 2}]}")
+    assert d.level == 1
+}
+
+test "a missing problems list is refused with a readable message" {
+    let assert .Err(msg) = parse_level("{}")
+    assert msg.contains("no problems")
+}
+
+test "a bad op is refused naming the problem" {
+    let assert .Err(msg) = parse_level("{\"problems\": [{\"a\": 1, \"op\": \"x\", \"b\": 2}]}")
+    assert msg.contains("problems[0]")
+    assert msg.contains("\"op\"")
+}
+
+test "operands above 20 are refused" {
+    let assert .Err(msg) = parse_level("{\"problems\": [{\"a\": 21, \"op\": \"+\", \"b\": 1}]}")
+    assert msg.contains("problems[0]")
+    assert msg.contains("21")
+}
+
+test "a sum above 20 is refused" {
+    let assert .Err(msg) = parse_level("{\"problems\": [{\"a\": 15, \"op\": \"+\", \"b\": 9}]}")
+    assert msg.contains("15 + 9")
+}
+
+test "a negative subtraction is refused" {
+    let assert .Err(msg) = parse_level("{\"problems\": [{\"a\": 3, \"op\": \"-\", \"b\": 5}]}")
+    assert msg.contains("subtraction")
+}
+
+test "an empty wall is refused" {
+    let assert .Err(msg) = parse_level("{\"problems\": []}")
+    assert msg.contains("no problems")
+}
+
+test "more than ten problems are refused" {
+    let s = "{\"problems\": ["
+    for i in 0..11 {
+        if i > 0 { s.push(", ") }
+        s.push("{\"a\": 1, \"op\": \"+\", \"b\": 1}")
+    }
+    s.push("]}")
+    let assert .Err(msg) = parse_level(s)
+    assert msg.contains("at most 10")
+}
+
+test "bad JSON is refused as invalid level JSON" {
+    let assert .Err(msg) = parse_level("{not json")
+    assert msg.contains("not valid level JSON")
+}
+
+test "level_to_json round-trips through parse_level" {
+    let problems: Vec<Problem> = []
+    problems.push(Problem { a: 4, op: .Add, b: 5 })
+    problems.push(Problem { a: 12, op: .Sub, b: 7 })
+    let text = level_to_json(3, problems)
+    let assert .Ok(d) = parse_level(text)
+    assert d.level == 3
+    assert d.problems.len() == 2
+    assert d.problems[1] == Problem { a: 12, op: .Sub, b: 7 }
+}
+
+test "generate_level is deterministic and stays in range" {
+    let a = generate_level(1, 42)
+    let b = generate_level(1, 42)
+    assert a.level == 1 && b.level == 1
+    assert a.problems.len() == 3
+    assert b.problems.len() == 3
+    for i in 0..a.problems.len() {
+        assert a.problems[i] == b.problems[i]
+    }
+    for p in a.problems {
+        assert p.a <= MAX_OPERAND && p.b <= MAX_OPERAND
+        assert p.answer() <= MAX_RESULT
+    }
+    for i in 0..a.problems.len() {
+        for j in i + 1..a.problems.len() {
+            assert a.problems[i] != a.problems[j]
+        }
+    }
+}
+
+test "generate_level grows the wall with the level" {
+    assert generate_level(1, 1).problems.len() == 3
+    assert generate_level(2, 1).problems.len() == 4
+    assert generate_level(3, 1).problems.len() == 5
+    assert generate_level(4, 1).problems.len() == 6
+    assert generate_level(9, 1).problems.len() == 6
+}
+
+test "level file round-trips through disk" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("mathgame")?
+        defer std.test.TempDir.close_quiet(move t)
+        let path = t.join("level_7.json")?
+        let lvl = generate_level(7, 99)
+        let assert .Ok(saved) = save_level_file(path, lvl.level, lvl.problems)
+        assert saved
+        let assert .Ok(back) = load_level_file(path)
+        assert back.level == 7
+        assert back.problems.len() == lvl.problems.len()
+        for i in 0..back.problems.len() {
+            assert back.problems[i] == lvl.problems[i]
+        }
+        let assert .Err(msg) = load_level_file(t.join("nope.json")?)
+        assert msg.contains("not found")
+    }
+}

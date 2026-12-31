@@ -1,0 +1,86 @@
+namespace mathgame
+
+/// Renderer images loaded once at startup. `digits[set * 10 + d]` is digit `d` of number
+/// block color set `set` (0..=4); `ground[k]` holds the six winter ground tiles.
+pub struct Art {
+    pub digits: Vec<ui.ImageId> = []
+    pub ground: Vec<ui.ImageId> = []
+}
+
+/// How many number block color sets ship in assets/tiles.
+pub const SET_COUNT: u64 = 5
+
+/// Which of the six loaded ground images sits in strip slot `i` of the nine-tile floor.
+pub fn ground_slot(i: u64) -> u64 {
+    match i % 9 {
+        0 => 3
+        1 => 0
+        2 => 1
+        3 => 4
+        4 => 2
+        5 => 5
+        6 => 0
+        7 => 1
+        _ => 2
+    }
+}
+
+/// File name of the `k`th ground image under assets/ground.
+pub fn ground_file(k: u64) -> str {
+    match k {
+        0 => "ground1.png"
+        1 => "ground2.png"
+        2 => "ground3.png"
+        3 => "groundice1.png"
+        4 => "groundice2.png"
+        _ => "groundice3.png"
+    }
+}
+
+/// Path of `rel` under the project folder (`base_dir` empty means the current directory).
+pub fn join_base(base_dir: str, rel: str) -> str {
+    if base_dir == "" { rel.clone() } else { std.path.join(base_dir, rel) }
+}
+
+/// Loads every tile PNG, decodes it and uploads it to the window. The error names the first
+/// file that could not be loaded so a missing asset folder is easy to diagnose.
+pub fn load_art(mut sh: ui.Window, base_dir: str) -> Result<Art, str> needs { ui.WindowHost, std.sys.Fs } {
+    let art = Art {}
+    let caps = image.Caps.default()
+    for s in 0..SET_COUNT {
+        for d in 0..10 {
+            let rel = "assets/tiles/set${s + 1}_${d}.png"
+            let path = join_base(base_dir, rel)
+            let id = match load_one(mut sh, path, caps) {
+                .Ok(id) => id
+                .Err(msg) => return .Err(msg)
+            }
+            art.digits.push(id)
+        }
+    }
+    for k in 0..6 {
+        let rel = "assets/ground/${ground_file(k)}"
+        let path = join_base(base_dir, rel)
+        let id = match load_one(mut sh, path, caps) {
+            .Ok(id) => id
+            .Err(msg) => return .Err(msg)
+        }
+        art.ground.push(id)
+    }
+    .Ok(art)
+}
+
+/// Reads, decodes and uploads one PNG, or explains which step failed.
+priv fn load_one(mut sh: ui.Window, path: str, caps: image.Caps) -> Result<ui.ImageId, str> needs { ui.WindowHost, std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind, .. } => return .Err("cannot read $path: ${io_kind_text(kind)}")
+    }
+    let decoded: Result<image.Image, image.Error> = try image.decode(bytes, caps)
+    let img = match decoded {
+        .Ok(img) => img
+        .Err(e) => return .Err("cannot decode $path as an image: $e")
+    }
+    let id = sh.upload_image(img.pixels.view_of(), img.w.to_u64(), img.h.to_u64())
+    if id.is_none() { return .Err("$path decoded but the renderer refused it") }
+    .Ok(id)
+}

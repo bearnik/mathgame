@@ -1,0 +1,412 @@
+namespace mathgame
+
+/// Layout geometry of the playfield (points). Window 1160x840: a HUD bar at the top, the
+/// wall resting on the ground strip at the bottom.
+pub const WIN_W: f32 = 1160.0
+pub const WIN_H: f32 = 840.0
+pub const HUD_H: f32 = 88.0
+pub const GROUND_H: f32 = 128.0
+/// Top edge of the ground strip = bottom of the wall (WIN_H - GROUND_H).
+pub const BOARD_BOTTOM: f32 = 712.0
+pub const TILE: f32 = 84.0
+pub const TILE_GAP: f32 = 4.0
+pub const COL_GAP: f32 = 22.0
+
+/// Timing of the animations, in nanoseconds of game clock.
+pub const COL_STAGGER_NS: u64 = 90_000_000
+pub const DROP_NS: u64 = 460_000_000
+pub const BOUNCE_NS: u64 = 170_000_000
+pub const PIECE_LIFE_NS: u64 = 1_150_000_000
+pub const LEVEL_DONE_NS: u64 = 1_500_000_000
+/// Longest step the game clock takes in one frame (a stall does not fast-forward motion).
+pub const MAX_STEP_NS: u64 = 100_000_000
+/// Gravity pulling destroyed bricks down (pt/s^2).
+pub const PIECE_GRAVITY: f32 = 1900.0
+
+/// Left x of the wall when it holds `ncols` columns, centered in the window.
+pub fn wall_left(ncols: u64) -> f32 {
+    if ncols == 0 { return 0.0 }
+    let total = ncols.to_f32() * TILE + (ncols - 1).to_f32() * COL_GAP
+    (WIN_W - total) * 0.5
+}
+
+/// Top y of a column of `rows` bricks resting on the ground.
+pub fn column_top(rows: u64) -> f32 {
+    let col_h = rows.to_f32() * TILE + (rows - 1).to_f32() * TILE_GAP
+    BOARD_BOTTOM - col_h
+}
+
+/// Resting top-left corner of brick `row` (from the top) in `col`.
+pub fn tile_xy(ncols: u64, col: u64, row: u64, rows: u64) -> (f32, f32) {
+    let x = wall_left(ncols) + col.to_f32() * (TILE + COL_GAP)
+    let y = column_top(rows) + row.to_f32() * (TILE + TILE_GAP)
+    (x, y)
+}
+
+/// One brick of a problem column.
+@derive(Copy, Eq, Show)
+pub enum TileKind {
+    Digit { d: u8 }
+    Plus
+    Minus
+    Equals
+    Answer
+}
+
+/// Life cycle of one problem column.
+@derive(Copy, Eq, Show)
+pub enum ColStatus {
+    /// Dropping in from the top of the window.
+    Falling
+    /// Resting; the answer brick may be selected and typed in.
+    Ready
+    /// The typed answer was wrong: the answer brick is red.
+    Wrong
+    /// The answer was right: the column broke into pieces.
+    Destroying
+    /// The pieces are gone; the column is cleared.
+    Gone
+}
+
+/// One problem column: its bricks plus the player's answer so far.
+pub struct Column {
+    pub problem: Problem
+    pub tiles: Vec<TileKind>
+    pub typed: u64 = 0
+    pub typed_len: u8 = 0
+    pub status: ColStatus = .Falling
+    pub drop_start_ns: u64 = 0
+    pub destroyed_ns: u64 = 0
+}
+
+/// A brick flying away from a correctly answered column.
+@derive(Copy)
+pub struct Piece {
+    pub col: u64
+    pub kind: TileKind
+    pub x: f32
+    pub y: f32
+    pub vx: f32
+    pub vy: f32
+    pub spin0: f32
+    pub spin_v: f32
+    pub born_ns: u64
+}
+
+/// Level-wide phase.
+@derive(Copy, Eq, Show)
+pub enum Phase { Playing, LevelDone }
+
+/// The bricks of one problem, top to bottom: the digits of `a`, the operator, the digits
+/// of `b`, the equals sign and the answer brick.
+pub fn problem_tiles(p: Problem) -> Vec<TileKind> {
+    let out: Vec<TileKind> = []
+    push_number(mut out, p.a)
+    out.push(match p.op {
+        .Add => TileKind.Plus
+        .Sub => TileKind.Minus
+    })
+    push_number(mut out, p.b)
+    out.push(TileKind.Equals)
+    out.push(TileKind.Answer)
+    out
+}
+
+priv fn push_number(mut out: Vec<TileKind>, n: u64) {
+    if n >= 10 {
+        out.push(TileKind.Digit { d: (n / 10).to_u8() })
+        out.push(TileKind.Digit { d: (n % 10).to_u8() })
+    } else {
+        out.push(TileKind.Digit { d: n.to_u8() })
+    }
+}
+
+/// Everything the player does, plus the 16 ms animation frame tick.
+@derive(Copy, Eq)
+pub enum Msg {
+    Frame
+    PauseToggle
+    Continue
+    GiveUp
+    Select { col: u64 }
+    Digit { d: u8 }
+    Backspace
+    Submit
+}
+
+/// The whole game state. `draw` reads it; `on` mutates it.
+pub struct Game {
+    pub level: u64 = 1
+    pub columns: Vec<Column> = []
+    pub pieces: Vec<Piece> = []
+    pub selected: Option<u64> = .None
+    pub phase: Phase = .Playing
+    pub paused: bool = false
+    /// Accumulated unpaused play time; all animation timestamps live in this clock.
+    pub clock_ns: u64 = 0
+    pub last_real_ns: u64 = 0
+    pub ticking: bool = false
+    pub level_done_ns: u64 = 0
+    pub want_next_level: bool = false
+    pub error_text: Option<str> = .None
+    pub art: Art = Art {}
+    /// Sound events raised since the main loop last drained them: the loop turns each set
+    /// flag into a player process and clears it.
+    pub sfx_right: bool = false
+    pub sfx_wrong: bool = false
+    pub sfx_break: bool = false
+    pub sfx_win: bool = false
+}
+
+/// What a submitted answer did.
+@derive(Copy, Eq, Show)
+pub enum SubmitOutcome { Ignored, Wrong, Right }
+
+/// Starts (or restarts) the game with a freshly loaded level. The incoming wall's bricks
+/// are about to drop and settle into place, which raises the break sound once.
+pub fn Game.start_level(mut g: Game, data: LevelData) {
+    g.level = data.level
+    g.columns = []
+    g.pieces = []
+    g.selected = .None
+    g.phase = .Playing
+    g.level_done_ns = 0
+    g.want_next_level = false
+    g.paused = false
+    g.sfx_break = true
+    let n = data.problems.len()
+    for i in 0..n {
+        let p = data.problems[i]
+        g.columns.push(Column {
+            problem: p
+            tiles: problem_tiles(p)
+            typed: 0
+            typed_len: 0
+            status: .Falling
+            drop_start_ns: g.clock_ns + i * COL_STAGGER_NS
+            destroyed_ns: 0
+        })
+    }
+}
+
+/// Advances the play clock from the real monotonic clock; it stops while paused.
+pub fn Game.sync_clock(mut g: Game) {
+    let now = std.perf.now_ns()
+    let dt = if now > g.last_real_ns { now - g.last_real_ns } else { 0 }
+    g.last_real_ns = now
+    if !g.paused {
+        let step = if dt > MAX_STEP_NS { MAX_STEP_NS } else { dt }
+        g.clock_ns += step
+    }
+}
+
+/// Moves columns between their life-cycle states as the clock passes their timestamps.
+pub fn Game.advance(mut g: Game) {
+    let n = g.columns.len()
+    for i in 0..n {
+        let st = g.columns[i].status
+        match st {
+            .Falling => {
+                if g.clock_ns >= g.columns[i].drop_start_ns + DROP_NS {
+                    g.columns[i].status = .Ready
+                }
+            }
+            .Destroying => {
+                if g.clock_ns >= g.columns[i].destroyed_ns + PIECE_LIFE_NS {
+                    g.columns[i].status = .Gone
+                }
+            }
+            _ => ()
+        }
+    }
+    prune_pieces(mut g)
+    if g.phase is .Playing {
+        if n > 0 && g.all_columns_gone() {
+            g.phase = .LevelDone
+            g.level_done_ns = g.clock_ns
+            g.selected = .None
+            g.sfx_win = true
+        }
+    } else if g.phase is .LevelDone {
+        if g.clock_ns >= g.level_done_ns + LEVEL_DONE_NS {
+            g.want_next_level = true
+        }
+    }
+}
+
+/// How many columns are already solved (breaking apart or cleared).
+pub fn Game.solved_count(g: Game) -> u64 {
+    let n: u64 = 0
+    for c in g.columns {
+        if c.status is .Destroying | .Gone { n += 1 }
+    }
+    n
+}
+
+pub fn Game.all_columns_gone(g: Game) -> bool {
+    for i in 0..g.columns.len() {
+        if !(g.columns[i].status is .Gone) { return false }
+    }
+    true
+}
+
+priv fn prune_pieces(mut g: Game) {
+    if g.pieces.len() == 0 { return }
+    let now = g.clock_ns
+    let keep: Vec<Piece> = []
+    for p in g.pieces {
+        if now < p.born_ns + PIECE_LIFE_NS { keep.push(p) }
+    }
+    g.pieces = keep
+}
+
+/// Whether the 16 ms frame loop should keep running.
+pub fn Game.needs_frames(g: Game) -> bool {
+    if g.error_text is .Some(_) { return false }
+    if g.phase is .LevelDone { return true }
+    for c in g.columns {
+        if c.status is .Falling | .Destroying { return true }
+    }
+    g.pieces.len() > 0
+}
+
+/// Upward shift of a whole column while it drops in (and bounces on landing), in points.
+/// At `clock_ns == drop_start_ns` the top brick sits at window y=0.
+pub fn Game.drop_shift(g: Game, col: u64, top_y: f32) -> f32 {
+    let start = g.columns[col].drop_start_ns
+    if g.clock_ns < start { return top_y }
+    let elapsed = g.clock_ns - start
+    if elapsed < DROP_NS {
+        let p = elapsed.to_f32() / DROP_NS.to_f32()
+        return top_y * (1.0 - p * p)
+    }
+    let after = elapsed - DROP_NS
+    if after < BOUNCE_NS {
+        let q = after.to_f32() / BOUNCE_NS.to_f32()
+        return 7.0 * 4.0 * q * (1.0 - q)
+    }
+    0.0
+}
+
+/// Selects the answer brick of `col` when that column is resting.
+pub fn Game.select_col(mut g: Game, col: u64) {
+    if g.paused || !(g.phase is .Playing) { return }
+    if col >= g.columns.len() { return }
+    let st = g.columns[col].status
+    match st {
+        .Ready | .Wrong => g.selected = .Some(col)
+        _ => ()
+    }
+}
+
+/// Types digit `d` into the selected column's answer brick (at most two digits, 0..=20).
+pub fn Game.type_digit(mut g: Game, d: u8) {
+    if g.paused || !(g.phase is .Playing) { return }
+    let .Some(col) = g.selected else { return }
+    if col >= g.columns.len() { return }
+    let st = g.columns[col].status
+    if !(st is .Ready | .Wrong) { return }
+    let len = g.columns[col].typed_len
+    if len >= 2 { return }
+    if len == 1 && g.columns[col].typed == 0 {
+        g.columns[col].typed = d.to_u64()
+    } else {
+        g.columns[col].typed = g.columns[col].typed * 10 + d.to_u64()
+        g.columns[col].typed_len = len + 1
+    }
+    if st is .Wrong { g.columns[col].status = .Ready }
+}
+
+/// Removes the last typed digit.
+pub fn Game.backspace(mut g: Game) {
+    if g.paused || !(g.phase is .Playing) { return }
+    let .Some(col) = g.selected else { return }
+    if col >= g.columns.len() { return }
+    let st = g.columns[col].status
+    if !(st is .Ready | .Wrong) { return }
+    let len = g.columns[col].typed_len
+    if len == 0 { return }
+    if len == 1 {
+        g.columns[col].typed = 0
+        g.columns[col].typed_len = 0
+    } else {
+        g.columns[col].typed = g.columns[col].typed / 10
+        g.columns[col].typed_len = len - 1
+    }
+    if st is .Wrong { g.columns[col].status = .Ready }
+}
+
+/// Checks the typed answer of the selected column. A wrong answer turns the brick red
+/// (raising the wrong-answer sound); a right one breaks the whole column into pieces
+/// (raising the right-answer and break sounds).
+pub fn Game.submit(mut g: Game) -> SubmitOutcome {
+    if g.paused || !(g.phase is .Playing) { return .Ignored }
+    let .Some(col) = g.selected else { return .Ignored }
+    if col >= g.columns.len() { return .Ignored }
+    let st = g.columns[col].status
+    if !(st is .Ready | .Wrong) { return .Ignored }
+    if g.columns[col].typed_len == 0 { return .Ignored }
+    let typed = g.columns[col].typed
+    let answer = g.columns[col].problem.answer()
+    if typed == answer {
+        break_column(mut g, col)
+        g.sfx_right = true
+        g.sfx_break = true
+        .Right
+    } else {
+        g.columns[col].status = .Wrong
+        g.sfx_wrong = true
+        .Wrong
+    }
+}
+
+/// Toggles the Escape pause. Entering the pause raises the level-win sound (the pause
+/// jingle); resuming is silent.
+pub fn Game.toggle_pause(mut g: Game) {
+    if !(g.phase is .Playing) { return }
+    g.paused = !g.paused
+    if g.paused { g.sfx_win = true }
+}
+
+priv fn break_column(mut g: Game, col: u64) {
+    let n = g.columns.len()
+    let rows = g.columns[col].tiles.len()
+    for r in 0..rows {
+        let (x, y) = tile_xy(n, col, r, rows)
+        let kind = g.columns[col].tiles[r]
+        let seed1 = std.rand.splitmix_mix(g.clock_ns ^ (col * 1_000_003) ^ (r * 97_409) ^ (g.level * 7_919))
+        let seed2 = std.rand.splitmix_mix(seed1 ^ 0x51_7CC1_B727_EB1A)
+        let vx = (seed1 % 321).to_f32() - 160.0
+        let vy = -120.0 - (seed2 % 300).to_f32()
+        let spin = (seed2 % 481).to_f32() - 240.0
+        let start_rot = (seed1 % 21).to_f32() - 10.0
+        g.pieces.push(Piece {
+            col
+            kind
+            x
+            y
+            vx
+            vy
+            spin0: start_rot
+            spin_v: spin
+            born_ns: g.clock_ns
+        })
+    }
+    g.columns[col].status = .Destroying
+    g.columns[col].destroyed_ns = g.clock_ns
+    g.selected = .None
+}
+
+/// Where a flying brick is `elapsed_ns` after it broke free: (x, y, rotation degrees, alpha).
+pub fn piece_pose(p: Piece, elapsed_ns: u64) -> (f32, f32, f32, f32) {
+    let t = elapsed_ns.to_f32() / 1_000_000_000.0
+    let x = p.x + p.vx * t
+    let y = p.y + p.vy * t + 0.5 * PIECE_GRAVITY * t * t
+    let rot = p.spin0 + p.spin_v * t
+    let life = PIECE_LIFE_NS.to_f32()
+    let fade_start = life * 0.55
+    let e = elapsed_ns.to_f32()
+    let fade = if e <= fade_start { 1.0 } else { 1.0 - (e - fade_start) / (life - fade_start) }
+    let alpha = if fade < 0.0 { 0.0 } else if fade > 1.0 { 1.0 } else { fade }
+    (x, y, rot, alpha)
+}

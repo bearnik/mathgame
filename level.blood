@@ -1,0 +1,188 @@
+namespace mathgame
+
+/// One arithmetic operation in a problem.
+@derive(Copy, Eq, Show)
+pub enum Op { Add, Sub }
+
+/// A validated problem: `a op b = ?`.
+@derive(Copy, Eq, Show)
+pub struct Problem {
+    pub a: u64
+    pub op: Op
+    pub b: u64
+}
+
+/// The answer the game expects for `p`.
+pub fn Problem.answer(p: Problem) -> u64 {
+    match p.op {
+        .Add => p.a + p.b
+        .Sub => p.a - p.b
+    }
+}
+
+/// Operands run 0..=20; sums stay within 20 so first graders meet only facts up to 20.
+pub const MAX_OPERAND: u64 = 20
+pub const MAX_RESULT: u64 = 20
+pub const MAX_PROBLEMS: u64 = 10
+
+/// A problem exactly as it is written in the level JSON file.
+@derive(std.Json)
+pub struct ProblemJson {
+    pub a: u64
+    pub op: str
+    pub b: u64
+}
+
+/// A level file exactly as it is written on disk.
+@derive(std.Json)
+pub struct LevelJson {
+    pub level: u64 = 1
+    pub problems: Vec<ProblemJson> = []
+}
+
+/// A validated level ready to play.
+pub struct LevelData {
+    pub level: u64
+    pub problems: Vec<Problem>
+}
+
+pub fn op_from_text(text: str) -> Option<Op> {
+    match text {
+        "+" => .Some(.Add)
+        "-" => .Some(.Sub)
+        _ => .None
+    }
+}
+
+pub fn op_text(op: Op) -> str {
+    match op {
+        .Add => "+"
+        .Sub => "-"
+    }
+}
+
+/// Checks a decoded file and turns it into playable problems. On a mistake it names the
+/// offending entry so the file can be fixed by hand.
+pub fn validate_level(j: LevelJson) -> Result<LevelData, str> {
+    let count = j.problems.len()
+    if count < 1 { return .Err("level has no problems: add at least one object under \"problems\"") }
+    if count > MAX_PROBLEMS { return .Err("level has $count problems; the wall fits at most $MAX_PROBLEMS") }
+    let out: Vec<Problem> = []
+    for i in 0..count {
+        let pj = j.problems[i]
+        if pj.a > MAX_OPERAND { return .Err("problems[${i}]: \"a\" is ${pj.a}; use a number from 0 to $MAX_OPERAND") }
+        if pj.b > MAX_OPERAND { return .Err("problems[${i}]: \"b\" is ${pj.b}; use a number from 0 to $MAX_OPERAND") }
+        let op = match op_from_text(pj.op) {
+            .Some(op) => op
+            .None => return .Err("problems[${i}]: \"op\" is \"${pj.op}\"; use \"+\" or \"-\"")
+        }
+        match op {
+            .Add => {
+                if pj.a + pj.b > MAX_RESULT { return .Err("problems[${i}]: ${pj.a} + ${pj.b} is more than $MAX_RESULT; keep sums up to $MAX_RESULT") }
+            }
+            .Sub => {
+                if pj.b > pj.a { return .Err("problems[${i}]: for subtraction \"b\" (${pj.b}) must not be larger than \"a\" (${pj.a})") }
+            }
+        }
+        out.push(Problem { a: pj.a, op, b: pj.b })
+    }
+    .Ok(LevelData { level: j.level, problems: out })
+}
+
+/// Parses level file text. The error is a human-readable message ready to show.
+pub fn parse_level(text: str) -> Result<LevelData, str> {
+    let decoded: Result<LevelJson, std.json.Bad> = try std.json.decode<LevelJson>(text)
+    match decoded {
+        .Ok(j) => validate_level(j)
+        .Err(bad) => .Err("not valid level JSON: ${bad.format()}")
+    }
+}
+
+/// Whether `xs` already holds `p`.
+pub fn has_problem(xs: Vec<Problem>, p: Problem) -> bool {
+    for q in xs {
+        if q == p { return true }
+    }
+    false
+}
+
+priv fn random_problem(mut rng: std.rand.Rng) -> Problem {
+    if rng.below(2) == 0 {
+        let a = rng.below(11)
+        let b = rng.below(11)
+        return Problem { a, op: .Add, b }
+    }
+    let a = rng.below(21)
+    let b = rng.below(a + 1)
+    Problem { a, op: .Sub, b }
+}
+
+/// Generates a fresh level with `level + 2` problems (3 at level 1, capped at 6), all
+/// distinct. Deterministic for a given `seed`.
+pub fn generate_level(level: u64, seed: u64) -> LevelData {
+    let rng = std.rand.seeded(seed)
+    let want_raw = level + 2
+    let want = if want_raw > 6 { 6 } else { want_raw }
+    let out: Vec<Problem> = []
+    let tries: u64 = 0
+    while out.len() < want && tries < 500 {
+        tries += 1
+        let p = random_problem(mut rng)
+        if !has_problem(out, p) { out.push(p) }
+    }
+    LevelData { level, problems: out }
+}
+
+/// The JSON text for a level, pretty-printed so it is easy to edit by hand.
+pub fn level_to_json(level: u64, problems: Vec<Problem>) -> str {
+    let pj: Vec<ProblemJson> = []
+    for p in problems {
+        pj.push(ProblemJson { a: p.a, op: op_text(p.op), b: p.b })
+    }
+    let compact = std.json.encode(LevelJson { level, problems: pj })
+    try { std.json.format_pretty(compact)? } catch { std.json.Bad { .. } => compact }
+}
+
+/// `levels/level_3.json` style path for `level`.
+pub fn level_file_path(dir: str, level: u64) -> str {
+    std.path.join(dir, "level_${level}.json")
+}
+
+/// Short text for an I/O failure kind.
+pub fn io_kind_text(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "not found"
+        .Denied => "permission denied"
+        .Exists => "already exists"
+        .NotDir => "not a directory"
+        .IsDir => "is a directory"
+        .Invalid => "invalid"
+        .NotEmpty => "directory not empty"
+        .TimedOut => "timed out"
+        .BrokenPipe => "broken pipe"
+        .WouldBlock => "would block"
+        .UnexpectedEof => "unexpected end of file"
+        .NotPermitted => "operation not permitted"
+        .Other { code } => "I/O error ${code}"
+    }
+}
+
+/// Reads and validates one level file. Errors are messages for the player/editor.
+pub fn load_level_file(path: str) -> Result<LevelData, str> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind, .. } => return .Err("cannot read $path: ${io_kind_text(kind)}")
+    }
+    let text = std.text.from_utf8(bytes) catch {
+        std.Malformed { .. } => return .Err("$path is not valid UTF-8 text")
+    }
+    parse_level(text)
+}
+
+/// Writes a level file; returns the write error message when it fails.
+pub fn save_level_file(path: str, level: u64, problems: Vec<Problem>) -> Result<bool, str> needs { std.sys.Fs } {
+    let text = level_to_json(level, problems)
+    std.sys.write_text(path, text) catch {
+        std.sys.IoError { kind, .. } => return .Err("cannot write $path: ${io_kind_text(kind)}")
+    }
+    .Ok(true)
+}

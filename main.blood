@@ -1,0 +1,142 @@
+namespace mathgame
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } { run() }
+}
+
+/// The project folder holding assets/ and levels/: the current directory when it has
+/// them, otherwise the directory of the executable (so a launcher shortcut works).
+priv fn base_dir() -> str needs { std.sys.Fs, std.sys.Process } {
+    if directory_has_assets("") { return "" }
+    let self_path = std.sys.Process.self_path() ?? ""
+    let exe_dir = std.path.parent(self_path) ?? ""
+    if exe_dir != "" && directory_has_assets(exe_dir) { return exe_dir }
+    ""
+}
+
+priv fn directory_has_assets(base: str) -> bool needs { std.sys.Fs } {
+    let probe = if base == "" { "assets/tiles" } else { std.path.join(base, "assets/tiles") }
+    std.sys.Fs.exists(probe) ?? false
+}
+
+priv fn levels_dir_for(base: str) -> str {
+    if base == "" { "levels" } else { std.path.join(base, "levels") }
+}
+
+/// Level `n` comes from `levels/level_N.json` when that file exists (so hand-edited levels
+/// are used as written), otherwise a fresh level is generated and saved there. The level
+/// number is the file number; the JSON "level" field is informative and replaced here.
+priv fn obtain_level(n: u64, levels: str) -> Result<LevelData, str> needs { std.sys.Fs } {
+    let path = level_file_path(levels, n)
+    if std.sys.Fs.exists(path) ?? false {
+        return match load_level_file(path) {
+            .Ok(d) => .Ok(LevelData { level: n, problems: d.problems })
+            .Err(msg) => .Err(msg)
+        }
+    }
+    let seed = std.perf.now_ns() ^ (n * 1_000_003) ^ (n << 32)
+    let data = generate_level(n, seed)
+    std.sys.Fs.make_dir_all(levels) catch {
+        std.sys.IoError { kind, .. } => return .Err("cannot create $levels: ${io_kind_text(kind)}")
+    }
+    match save_level_file(path, data.level, data.problems) {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+    .Ok(data)
+}
+
+/// Called from the main loop once the level-complete banner has run its course.
+priv fn advance_level(mut g: Game, levels: str) needs { std.sys.Fs } {
+    let next = g.level + 1
+    match obtain_level(next, levels) {
+        .Ok(data) => g.start_level(data)
+        .Err(msg) => { g.error_text = .Some(msg) }
+    }
+}
+
+/// Starts a player for every sound event the game raised since the last call, then
+/// clears the flags. Called from the main loop after the UI processed input and timers.
+priv fn play_pending_sounds(mut g: Game, base: str) needs { std.sys.Process } {
+    if g.sfx_right {
+        g.sfx_right = false
+        play_sound(base, "right_answear.mp3")
+    }
+    if g.sfx_wrong {
+        g.sfx_wrong = false
+        play_sound(base, "wrong_answear.mp3")
+    }
+    if g.sfx_break {
+        g.sfx_break = false
+        play_sound(base, "break.wav")
+    }
+    if g.sfx_win {
+        g.sfx_win = false
+        play_sound(base, "level_win.mp3")
+    }
+}
+
+/// Plays one sound file under assets/audio without blocking the game: a tiny `/bin/sh`
+/// puts `pw-play` (PipeWire) in the background and exits at once; the detached player is
+/// reaped by init when it finishes. A missing player or file is silently ignored.
+priv fn play_sound(base: str, file: str) needs { std.sys.Process } {
+    let path = join_base(base, "assets/audio/${file}")
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "pw-play \"$1\" >/dev/null 2>&1 </dev/null &")
+    std.sys.arg(mut cmd, "sh")
+    std.sys.arg(mut cmd, path)
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return
+        std.sys.Nonzero { .. } => return
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, ui.WindowHost } {
+    let sh = ui.Window.open(WIN_W, WIN_H, "TheMathGame", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+    if !sh.is_open() { return 2u8 }
+    let _ = sh.set_min_size(WIN_W, WIN_H)
+    let base = base_dir()
+    let levels = levels_dir_for(base)
+    let game = Game { last_real_ns: std.perf.now_ns() }
+    match load_art(mut sh, base) {
+        .Ok(art) => { game.art = art }
+        .Err(msg) => { game.error_text = .Some(msg) }
+    }
+    if game.error_text is .None {
+        match obtain_level(1, levels) {
+            .Ok(data) => game.start_level(data)
+            .Err(msg) => { game.error_text = .Some(msg) }
+        }
+    }
+    let w = ui.Scene.open<Msg>(512, WIN_W, WIN_H)
+    let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(16, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    let text = ui.OutlineText {}
+    game.last_real_ns = std.perf.now_ns()
+    ui.dispatch_with(mut w, mut game, Msg.Frame, draw_game, on)
+    let open = true
+    while open {
+        let wait_ms: u64 = if game.needs_frames() && !game.paused { 4 } else { 16 }
+        open = {
+            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 16u64)
+            sh.poll_inputs_with(wait_ms, mut into, mut w, mut game, text, draw_game, on)
+        }
+        if open {
+            play_pending_sounds(mut game, base)
+            let now = std.sys.Clock.now()
+            w.input_with(mut game, ui.Input.Tick { now_ns: now }, draw_game, on)
+            play_pending_sounds(mut game, base)
+            if game.want_next_level {
+                game.want_next_level = false
+                advance_level(mut game, levels)
+                w.invalidate()
+            }
+            let kind = w.step_host_with(game, mut sh, draw_game)
+            if !(kind is ui.engine.FrameKind.Idle) {
+                let _ = sh.present(mut w, kind, w.wants_frame())
+            }
+        }
+    }
+    sh.close()
+    0u8
+}

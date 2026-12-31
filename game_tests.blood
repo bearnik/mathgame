@@ -1,0 +1,247 @@
+namespace mathgame
+
+priv fn sample_game() -> Game {
+    let g = Game { last_real_ns: 123 }
+    let ps: Vec<Problem> = []
+    ps.push(Problem { a: 4, op: .Add, b: 5 })
+    ps.push(Problem { a: 12, op: .Sub, b: 5 })
+    g.start_level(LevelData { level: 1, problems: ps })
+    g
+}
+
+priv fn ready_all(mut g: Game) {
+    g.clock_ns = 10_000_000_000
+    g.advance()
+}
+
+test "problem_tiles lays out the equation bricks" {
+    let t = problem_tiles(Problem { a: 4, op: .Add, b: 5 })
+    assert t.len() == 5
+    assert t[0] == TileKind.Digit { d: 4 }
+    assert t[1] == TileKind.Plus
+    assert t[2] == TileKind.Digit { d: 5 }
+    assert t[3] == TileKind.Equals
+    assert t[4] == TileKind.Answer
+    let u = problem_tiles(Problem { a: 12, op: .Sub, b: 5 })
+    assert u.len() == 6
+    assert u[0] == TileKind.Digit { d: 1 }
+    assert u[1] == TileKind.Digit { d: 2 }
+    assert u[2] == TileKind.Minus
+    assert u[3] == TileKind.Digit { d: 5 }
+    assert u[4] == TileKind.Equals
+    assert u[5] == TileKind.Answer
+}
+
+test "answers are sums and differences" {
+    assert Problem { a: 4, op: .Add, b: 5 }.answer() == 9
+    assert Problem { a: 12, op: .Sub, b: 5 }.answer() == 7
+    assert Problem { a: 0, op: .Add, b: 0 }.answer() == 0
+}
+
+test "start_level makes every column fall, staggered left to right" {
+    let g = sample_game()
+    assert g.level == 1
+    assert g.columns.len() == 2
+    assert g.columns[0].status is .Falling
+    assert g.columns[0].tiles.len() == 5
+    assert g.columns[1].tiles.len() == 6
+    assert g.columns[0].drop_start_ns == 0
+    assert g.columns[1].drop_start_ns == COL_STAGGER_NS
+    assert g.selected is .None
+    assert g.phase is .Playing
+}
+
+test "a falling column cannot be selected until it lands" {
+    let g = sample_game()
+    g.select_col(0)
+    assert g.selected is .None
+    ready_all(mut g)
+    assert g.columns[0].status is .Ready
+    assert g.columns[1].status is .Ready
+    g.select_col(0)
+    assert g.selected == .Some(0)
+    g.select_col(9)
+    assert g.selected == .Some(0)
+}
+
+test "typing builds up to two digits and backspace removes them" {
+    let g = sample_game()
+    ready_all(mut g)
+    g.select_col(1)
+    g.type_digit(1)
+    assert g.columns[1].typed == 1 && g.columns[1].typed_len == 1
+    g.type_digit(2)
+    assert g.columns[1].typed == 12 && g.columns[1].typed_len == 2
+    g.type_digit(9)
+    assert g.columns[1].typed == 12 && g.columns[1].typed_len == 2
+    g.backspace()
+    assert g.columns[1].typed == 1 && g.columns[1].typed_len == 1
+    g.backspace()
+    assert g.columns[1].typed == 0 && g.columns[1].typed_len == 0
+    g.type_digit(0)
+    assert g.columns[1].typed == 0 && g.columns[1].typed_len == 1
+    g.type_digit(5)
+    assert g.columns[1].typed == 5 && g.columns[1].typed_len == 1
+}
+
+test "typing without a selection does nothing" {
+    let g = sample_game()
+    ready_all(mut g)
+    g.type_digit(9)
+    assert g.columns[0].typed_len == 0 && g.columns[1].typed_len == 0
+}
+
+test "a wrong answer marks the brick red; editing clears it; the right one breaks the column" {
+    let g = sample_game()
+    ready_all(mut g)
+    g.select_col(0)
+    g.type_digit(8)
+    assert g.submit() == .Wrong
+    assert g.columns[0].status is .Wrong
+    assert g.selected == .Some(0)
+    g.backspace()
+    assert g.columns[0].status is .Ready
+    g.type_digit(9)
+    assert g.columns[0].typed == 9
+    assert g.submit() == .Right
+    assert g.columns[0].status is .Destroying
+    assert g.pieces.len() == 5
+    assert g.selected is .None
+}
+
+test "submitting an empty answer does nothing" {
+    let g = sample_game()
+    ready_all(mut g)
+    g.select_col(0)
+    assert g.submit() == .Ignored
+    assert g.columns[0].status is .Ready
+}
+
+test "starting a level raises the break sound for the incoming wall" {
+    let g = sample_game()
+    assert g.sfx_break
+    assert !g.sfx_right && !g.sfx_wrong && !g.sfx_win
+    g.sfx_break = false
+    ready_all(mut g)
+    assert !g.sfx_break
+}
+
+test "right, wrong, break and win moments raise their sound flags" {
+    let g = sample_game()
+    g.sfx_break = false
+    ready_all(mut g)
+    assert !g.sfx_right && !g.sfx_wrong && !g.sfx_break && !g.sfx_win
+    g.select_col(0)
+    g.type_digit(8)
+    assert g.submit() == .Wrong
+    assert g.sfx_wrong
+    assert !g.sfx_right && !g.sfx_break && !g.sfx_win
+    g.backspace()
+    g.type_digit(9)
+    assert g.submit() == .Right
+    assert g.sfx_right && g.sfx_break
+    assert !g.sfx_win
+    g.sfx_right = false
+    g.sfx_break = false
+    g.sfx_wrong = false
+    g.select_col(1)
+    g.type_digit(7)
+    assert g.submit() == .Right
+    g.clock_ns += PIECE_LIFE_NS + 1_000_000
+    g.advance()
+    assert g.phase is .LevelDone
+    assert g.sfx_win
+}
+
+test "entering the pause raises the win sound; resuming is silent" {
+    let g = sample_game()
+    ready_all(mut g)
+    g.toggle_pause()
+    assert g.paused
+    assert g.sfx_win
+    g.sfx_win = false
+    g.toggle_pause()
+    assert !g.paused
+    assert !g.sfx_win
+}
+
+test "solved columns clear and finishing the wall completes the level" {
+    let g = sample_game()
+    ready_all(mut g)
+    g.select_col(0)
+    g.type_digit(9)
+    assert g.submit() == .Right
+    g.select_col(1)
+    g.type_digit(7)
+    assert g.submit() == .Right
+    assert g.pieces.len() == 11
+    assert g.phase is .Playing
+    g.clock_ns += PIECE_LIFE_NS + 1_000_000
+    g.advance()
+    assert g.columns[0].status is .Gone
+    assert g.columns[1].status is .Gone
+    assert g.pieces.len() == 0
+    assert g.phase is .LevelDone
+    assert g.solved_count() == 2
+    assert !g.want_next_level
+    g.clock_ns += LEVEL_DONE_NS + 1_000_000
+    g.advance()
+    assert g.want_next_level
+}
+
+test "pause freezes selection and typing" {
+    let g = sample_game()
+    ready_all(mut g)
+    g.paused = true
+    g.select_col(0)
+    assert g.selected is .None
+    g.paused = false
+    g.select_col(0)
+    g.paused = true
+    g.type_digit(9)
+    assert g.columns[0].typed_len == 0
+}
+
+test "drop_shift starts at the top, lands at zero and bounces back up" {
+    let g = sample_game()
+    assert g.drop_shift(0, 276.0) == 276.0
+    g.clock_ns = DROP_NS / 2
+    let mid = g.drop_shift(0, 276.0)
+    assert mid < 276.0 && mid > 0.0
+    g.clock_ns = DROP_NS + BOUNCE_NS / 2
+    let bounce = g.drop_shift(0, 276.0)
+    assert bounce > 0.0 && bounce < 8.0
+    g.clock_ns = DROP_NS + BOUNCE_NS + 1
+    assert g.drop_shift(0, 276.0) == 0.0
+}
+
+test "the second column waits its stagger before falling" {
+    let g = sample_game()
+    g.clock_ns = COL_STAGGER_NS / 2
+    assert g.drop_shift(1, 188.0) == 188.0
+    g.advance()
+    assert g.columns[1].status is .Falling
+}
+
+test "piece_pose follows gravity, spin and fade" {
+    let p = Piece { col: 0, kind: .Plus, x: 100.0, y: 200.0, vx: 50.0, vy: -100.0, spin0: 0.0, spin_v: 90.0, born_ns: 0 }
+    let (x0, y0, r0, a0) = piece_pose(p, 0)
+    assert x0 == 100.0 && y0 == 200.0 && r0 == 0.0 && a0 == 1.0
+    let (x1, y1, r1, a1) = piece_pose(p, 1_000_000_000)
+    assert x1 == 150.0
+    assert y1 == 1050.0
+    assert r1 == 90.0
+    assert a1 > 0.0 && a1 < 1.0
+    let (_, _, _, a_end) = piece_pose(p, PIECE_LIFE_NS)
+    assert a_end == 0.0
+}
+
+test "the wall is centered and rests on the ground line" {
+    assert wall_left(0) == 0.0
+    assert wall_left(3) == 432.0
+    let (x, y) = tile_xy(3, 0, 0, 5)
+    assert x == 432.0
+    assert y == 276.0
+    let (_, last_y) = tile_xy(3, 0, 4, 5)
+    assert last_y + TILE == BOARD_BOTTOM
+}
